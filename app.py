@@ -32,62 +32,98 @@ def ss(val):
 
 def q(val): return '"' + ss(val) + '"'
 
-def build_csv(pi, inst, sub_date, ds_key, rows, fields):
-    cre = datetime.date.today().strftime('%Y%m%d')
-    hdr = '|'.join(q(x) for x in ['H', pi, inst, sub_date, DSM_VERSION, cre, ds_key])
-    lines = [hdr]
-    for row in rows:
-        vals = ['D'] + [ss(row.get(f, '')) for f in fields[1:]]
-        lines.append('|'.join(q(v) for v in vals))
-    return '\n'.join(lines)
-
-def normalize_col(c):
-    return re.sub(r'[^a-z0-9]', '_', str(c).lower().strip()).strip('_')
+def norm(c):
+    s = re.sub(r"[^a-z0-9]", "_", str(c).lower().strip())
+    s = re.sub(r"_+", "_", s).strip("_")
+    return s
 
 def match_columns(src_cols, dsm_cols):
     mapping = {}
-    src_norm = {normalize_col(c): c for c in src_cols}
-    dsm_norm = {normalize_col(c): c for c in dsm_cols}
-    for dn, dc in dsm_norm.items():
-        if dn in src_norm:
-            mapping[dc] = src_norm[dn]
-    for sc in src_cols:
-        sn = normalize_col(sc)
-        for dn, dc in dsm_norm.items():
-            if dc not in mapping and (sn in dn or dn in sn) and len(sn) > 3:
-                mapping[dc] = sc
+    src_n = {}
+    for c in src_cols:
+        n = norm(c)
+        if n not in src_n:
+            src_n[n] = c
+    dsm_n = {}
+    for c in dsm_cols:
+        n = norm(c)
+        dsm_n[n] = c
+    for dn, dc in dsm_n.items():
+        if dn in src_n:
+            mapping[dc] = src_n[dn]
+    alias = {
+        'borrowers_client_number': ['borrower_client_number','client_number','borrower_number'],
+        'collateral_reference_nr': ['collateral_reference_number','collateral_ref'],
+        'borrower_account_reference': ['borrower_account_ref','account_reference'],
+        'group_identification_joint_account_number': ['group_identification_joint_account_identification'],
+        'ii_drivers_licence_id_number': ['ii_driver_s_licence_id_number','ii_drivers_license_id_number'],
+        'ii_drivers_license_permit_number': ['ii_driver_s_license_permit_number'],
+        'sci_flag_for_ownership': ['sci_flag_for_ownership','sci_flag_of_ownership'],
+        'client_consent_flag': ['client_consent_flag','client_consent_f'],
+    }
+    for dsm_norm_key, alt_list in alias.items():
+        dsm_col = dsm_n.get(dsm_norm_key)
+        if dsm_col and dsm_col not in mapping:
+            for alt in alt_list:
+                if alt in src_n:
+                    mapping[dsm_col] = src_n[alt]
+                    break
+    for dn, dc in dsm_n.items():
+        if dc in mapping: continue
+        for sn, sc in src_n.items():
+            if sc in mapping.values(): continue
+            if len(dn) > 4 and len(sn) > 4:
+                if dn in sn or sn in dn:
+                    mapping[dc] = sc
+                    break
     return mapping
 
 def detect_dataset(sheet_name, cols):
     sn = sheet_name.lower().strip()
     for dk in DSM_FIELDS:
-        if sn == dk.lower() or sn.startswith(dk.lower()): return dk
-    kw = {'CBA':['loan','credit_account','borrower_account'],'CAP':['application','cap'],'BC':['cheque','bounced'],'CMC':['collateral','cmc'],'CCG':['guarantor','ccg'],'FRA':['fraud','malpractice','fra'],'PIS':['pis','institution_stakeholder'],'BS':['bs','borrower_stakeholder'],'IB':['branch','ib'],'PI':['participating','pi_data']}
+        if sn == dk.lower() or sn.startswith(dk.lower() + '_') or sn.startswith(dk.lower() + ' '): return dk
+    kw = {'CBA':['loan','credit_borrower','cba'],'CAP':['application','cap_'],'BC':['cheque','bounced','bc_'],'CMC':['collateral','cmc'],'CCG':['guarantor','ccg'],'FRA':['fraud','malpractice','fra'],'PIS':['pis','institution_stakeholder'],'BS':['bs_','borrower_stakeholder'],'IB':['branch','ib_'],'PI':['participating','pi_data']}
     for dk, words in kw.items():
         for w in words:
             if w in sn: return dk
-    cn = ' '.join(normalize_col(c) for c in cols)
+    cn = ' '.join(norm(c) for c in cols)
     if 'credit_account_reference' in cn or 'credit_account_date' in cn: return 'CBA'
     if 'credit_application_reference' in cn: return 'CAP'
     if 'cheque_number' in cn: return 'BC'
-    if 'collateral_type' in cn: return 'CMC'
+    if 'collateral_type' in cn or 'collateral_reference' in cn: return 'CMC'
     if 'guarantor_classification' in cn: return 'CCG'
-    if 'incident_date' in cn: return 'FRA'
+    if 'incident_date' in cn or 'forensic' in cn: return 'FRA'
     return None
 
-def map_dataframe(df, ds_key, col_mapping):
-    fields = DSM_FIELDS[ds_key]
-    rows = []
+def map_df_to_dsm(df, dk, col_map):
+    fields = DSM_FIELDS[dk]
+    out_rows = []
     for _, row in df.iterrows():
-        r = {}
-        for dsm_f in fields[1:]:
-            src_col = col_mapping.get(dsm_f, '')
-            if src_col and src_col in row.index:
-                r[dsm_f] = ss(row[src_col])
+        vals = []
+        for f in fields:
+            if f == 'Record_ID':
+                vals.append('D')
+            elif f in col_map and col_map[f] in row.index:
+                vals.append(ss(row[col_map[f]]))
             else:
-                r[dsm_f] = ''
-        rows.append(r)
-    return rows
+                vals.append('')
+        out_rows.append(vals)
+    return out_rows
+
+def build_csv(pi, inst, sub, dk, mapped_rows, fields):
+    cre = datetime.date.today().strftime('%Y%m%d')
+    hdr = '|'.join(q(x) for x in ['H', pi, inst, sub, DSM_VERSION, cre, dk])
+    lines = [hdr]
+    for row in mapped_rows:
+        lines.append('|'.join(q(v) for v in row))
+    return '\n'.join(lines)
+
+def build_xlsx(mapped_rows, fields, dk):
+    df = pd.DataFrame(mapped_rows, columns=fields)
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine='openpyxl') as w:
+        df.to_excel(w, sheet_name=dk, index=False)
+    return buf.getvalue()
 
 def gen_sample(dk, pi):
     fields = DSM_FIELDS[dk]
@@ -95,220 +131,204 @@ def gen_sample(dk, pi):
     today = datetime.date.today().strftime('%Y%m%d')
     mat = (datetime.date.today() + datetime.timedelta(days=365)).strftime('%Y%m%d')
     for n in range(1, 4):
-        r = {f: '' for f in fields[1:]}
-        r[fields[1]] = pi
-        if len(fields) > 2 and 'Branch' in fields[2]: r[fields[2]] = '00' + str(n)
+        r = [''] * len(fields)
+        r[0] = 'D'
+        r[1] = pi
+        if len(fields) > 2 and 'Branch' in fields[2]: r[2] = '00' + str(n)
         if dk == 'CBA':
-            r['Borrowers_Client_Number'] = 'CLT' + str(n).zfill(4)
-            r['Borrower_Classification'] = '0'
-            r['Credit_Account_Reference'] = 'LN' + str(n).zfill(6)
-            r['Credit_Account_Date'] = today
-            r['Credit_Amount'] = str(n * 1000000)
-            r['Credit_Account_Type'] = '10'
-            r['Transaction_Date'] = today
-            r['Currency'] = 'UGX'
-            r['Opening_Balance_Indicator'] = '1'
-            r['Maturity_Date'] = mat
-            r['Type_of_Interest'] = '0'
-            r['Interest_Calculation_Method'] = '1'
-            r['Annual_Interest_Rate_at_Disbursement'] = '33.60'
-            r['Annual_Interest_Rate_at_Reporting'] = '33.60'
-            r['Credit_Amortization_Type'] = '0'
-            r['Credit_Payment_Frequency'] = '5'
-            r['Number_of_Payments'] = str(n)
-            r['Current_Balance_Amount'] = str(n * 800000)
-            r['Current_Balance_Indicator'] = '0'
-            r['Credit_Account_Status'] = '5'
-            r['Last_Status_Change_Date'] = today
-            r['Credit_Account_Risk_Classification'] = '5'
-            r['Flag_for_Restructured_Credit'] = '1'
-            r['Client_Consent_Flag'] = 'Y'
-            r['Client_Advice_Notice_Flag'] = 'Y'
-            r['Term'] = '365'
-            r['Loan_Purpose'] = '1207'
-            r['Flag_for_Group'] = '1'
-            r['Flag_for_Joint_Account'] = '1'
-            r['Risk_Classification_Criteria'] = '0'
-            r['II_Country_ID'] = 'CM0000' + str(n) + '00X00A'
-            r['II_Country_Issuing_Authority'] = 'UG'
-            r['II_Nationality'] = 'UG'
-            r['II_Country_Of_Issue'] = 'UG'
-            r['GSCAFB_Surname'] = 'Surname' + str(n)
-            r['GSCAFB_Forename1'] = 'First' + str(n)
-            r['GSCAFB_Gender'] = str(n % 2)
-            r['PCI_Country_Code'] = 'UG'
-            r['PCI_Flag_of_Ownership'] = 'O'
-            r['PCI_Region'] = '0'
-            r['SCI_Country_Code'] = 'UG'
-            r['SCI_Flag_for_Ownership'] = 'O'
-            r['SCI_Region'] = '0'
+            r[3]='CLT'+str(n).zfill(4); r[4]='0'; r[5]='LN'+str(n).zfill(6); r[6]=today; r[7]=str(n*1000000); r[12]='10'; r[14]=today; r[15]='UGX'; r[16]='1'; r[17]=mat; r[18]='0'; r[19]='1'; r[20]='33.60'; r[21]='33.60'; r[23]='0'; r[24]='5'; r[25]=str(n); r[27]=str(n*800000); r[29]='0'; r[32]='5'; r[33]=today; r[34]='5'; r[38]='1'; r[46]='Y'; r[47]='Y'; r[48]='365'; r[49]='1207'; r[51]='1'; r[52]='1'; r[54]='0'
         elif dk == 'CMC':
-            r['Borrower_Client_Number'] = 'CLT' + str(n).zfill(4)
-            r['Borrower_Account_Reference'] = 'ACC' + str(n).zfill(4)
-            r['Borrower_Classification'] = '0'
-            r['Collateral_Type_Identification'] = '9'
-            r['Collateral_Reference_Nr'] = 'COL' + str(n).zfill(4)
-            r['Collateral_Description'] = 'Sample Property'
-            r['Collateral_Currency'] = 'UGX'
-            r['Collateral_Open_Market_Value'] = str(n * 100000000)
-            r['Collateral_Forced_Sale_Value'] = str(n * 70000000)
-            r['Collateral_Valuation_Expiry_Date'] = mat
-            r['Instrument_of_Claim'] = '6'
-            r['Valuation_Date'] = today
+            r[3]='CLT'+str(n).zfill(4); r[4]='ACC'+str(n).zfill(4); r[5]='0'; r[6]='9'; r[7]='COL'+str(n).zfill(4); r[8]='Sample Property'; r[9]='UGX'; r[10]=str(n*100000000); r[11]=str(n*70000000); r[12]=mat; r[13]='6'; r[14]=today
+        elif dk == 'CAP':
+            r[3]='CLT'+str(n).zfill(4); r[4]='APP'+str(n).zfill(6); r[5]='0'; r[6]=today; r[7]=str(n*500000); r[8]='UGX'; r[9]='10'; r[10]='0'; r[11]=today; r[14]='Y'; r[16]=str(n*500000); r[17]='UGX'
+        elif dk == 'CCG':
+            r[3]='CLT'+str(n).zfill(4); r[4]='ACC'+str(n).zfill(4); r[5]='0'; r[6]='0'; r[7]='0'
         rows.append(r)
     return rows
 
 def main():
     st.set_page_config(page_title='DATAMAP - BOU DSM v8.0', layout='wide')
     st.title('DATAMAP - BOU DSM v8.0 / DVR v6.0')
-    st.caption('Upload Excel/CSV. Auto-detect DSM columns. Map, align, export pipe-delimited CSV + Excel.')
+    st.caption('Upload data. Auto-detect and map columns to DSM format. Export pipe-delimited CSV + Excel with data properly aligned.')
 
     st.sidebar.header('Settings')
     pi = st.sidebar.text_input('PI Code', 'CB999')
     inst = st.sidebar.text_input('Institution Name', 'SAMPLE INSTITUTION LTD')
     sub_dt = st.sidebar.date_input('Submission Date', value=datetime.date.today().replace(day=28))
     sub = sub_dt.strftime('%Y%m%d')
+    st.sidebar.markdown('---')
+    st.sidebar.markdown('**DSM v8.0 Column Counts**')
+    for dk, f in DSM_FIELDS.items():
+        st.sidebar.text(dk + ': ' + str(len(f)) + ' cols')
     st.sidebar.warning('Prototype only.')
 
-    st.header('1. Upload File')
     up = st.file_uploader('Upload Excel (.xlsx) or CSV', type=['xlsx', 'xls', 'csv'])
     if not up:
-        st.info('Upload a file. If Excel has multiple sheets (CBA, CAP, CCG, CMC etc), each sheet is processed as a separate dataset.')
+        st.info('Upload a file to begin. Multi-sheet Excel workbooks are supported - each sheet becomes a dataset.')
         return
 
-    is_csv = up.name.endswith('.csv')
-
-    if is_csv:
-        df = pd.read_csv(up)
-        sheets = {'Sheet1': df}
+    if up.name.endswith('.csv'):
+        sheets = {'Sheet1': pd.read_csv(up)}
     else:
         xls = pd.ExcelFile(up)
         sheets = {sn: pd.read_excel(xls, sheet_name=sn) for sn in xls.sheet_names}
 
-    st.success('Loaded ' + str(len(sheets)) + ' sheet(s): ' + ', '.join(sheets.keys()))
+    st.success('File: ' + up.name + ' | Sheets: ' + ', '.join(sheets.keys()))
 
-    all_results = {}
-    all_mappings = {}
-    all_unmatched = {}
-
-    for sn, df in sheets.items():
-        if df.empty: continue
-        first_col = str(df.columns[0]).strip()
-        has_hd = False
-        if first_col.lower() in ['data', 'record_id', 'h', 'd']:
-            has_hd = True
+    proc = {}
+    for sn, raw_df in sheets.items():
+        if raw_df.empty: continue
+        df = raw_df.copy()
+        fc = str(df.columns[0]).strip().lower()
+        if fc in ['data', 'record_id', 'h', 'd', 'record']:
             hd_col = df.columns[0]
-            df = df[df[hd_col].astype(str).str.strip() == 'D'].copy()
+            df = df[df[hd_col].astype(str).str.strip().str.upper() == 'D'].copy()
             df = df.drop(columns=[hd_col], errors='ignore')
+            df = df.reset_index(drop=True)
 
         dk = detect_dataset(sn, df.columns.tolist())
+
         if dk is None:
-            st.warning('Sheet "' + sn + '": Could not auto-detect dataset type.')
-            dk_opts = list(DSM_FIELDS.keys())
-            dk = st.selectbox('Assign dataset for "' + sn + '"', ['(skip)'] + dk_opts, key='ds_' + sn)
+            st.warning('Sheet "' + sn + '": Cannot auto-detect dataset.')
+            dk = st.selectbox('Assign dataset for "' + sn + '"', ['(skip)'] + list(DSM_FIELDS.keys()), key='pick_' + sn)
             if dk == '(skip)': continue
 
         fields = DSM_FIELDS[dk]
-        col_map = match_columns(df.columns.tolist(), fields[1:])
-        matched = set(col_map.keys())
-        unmatched_dsm = [f for f in fields[1:] if f not in matched]
-        unmatched_src = [c for c in df.columns if c not in col_map.values()]
+        data_fields = fields[1:]
+        col_map = match_columns(df.columns.tolist(), data_fields)
 
-        all_mappings[sn] = {'dk': dk, 'map': col_map, 'unmatched_dsm': unmatched_dsm, 'unmatched_src': unmatched_src, 'df': df}
+        proc[sn] = {'dk': dk, 'df': df, 'map': col_map, 'fields': fields}
 
-    st.header('2. Column Mapping Review')
-    for sn, info in all_mappings.items():
-        dk = info['dk']
-        col_map = info['map']
-        unmatched_dsm = info['unmatched_dsm']
-        unmatched_src = info['unmatched_src']
-        df = info['df']
+    if not proc:
+        st.warning('No processable sheets found.')
+        return
 
-        with st.expander(sn + ' -> ' + dk + ' (' + DS_LABELS.get(dk, dk) + ') - ' + str(len(col_map)) + '/' + str(len(DSM_FIELDS[dk]) - 1) + ' columns matched'):
-            st.markdown('**Auto-matched:** ' + str(len(col_map)) + ' columns')
+    st.header('Column Mapping')
+    for sn, p in proc.items():
+        dk = p['dk']
+        df = p['df']
+        col_map = p['map']
+        fields = p['fields']
+        data_fields = fields[1:]
+        matched_count = len(col_map)
+        total_count = len(data_fields)
+        unmatched_dsm = [f for f in data_fields if f not in col_map]
+        unused_src = [c for c in df.columns if c not in col_map.values()]
+
+        with st.expander(sn + ' -> ' + dk + ' | Matched: ' + str(matched_count) + '/' + str(total_count), expanded=True):
+            if matched_count == total_count:
+                st.success('All ' + str(total_count) + ' DSM columns matched!')
+            else:
+                st.info(str(matched_count) + ' auto-matched. ' + str(len(unmatched_dsm)) + ' need manual mapping.')
+
+            st.markdown('**Matched columns:**')
+            match_data = [{'DSM Field': dsm, 'Source Column': src} for dsm, src in col_map.items()]
+            if match_data:
+                st.dataframe(pd.DataFrame(match_data), use_container_width=True, height=min(300, len(match_data) * 35 + 50))
+
             if unmatched_dsm:
-                st.markdown('**Unmatched DSM fields (' + str(len(unmatched_dsm)) + '):** Assign source columns below')
-                src_opts = ['(leave empty)'] + unmatched_src
-                for uf in unmatched_dsm[:30]:
-                    ch = st.selectbox(dk + ': ' + uf, src_opts, key='map_' + sn + '_' + uf)
+                st.markdown('**Unmatched DSM fields - assign source columns:**')
+                src_opts = ['(leave empty)'] + unused_src
+                for uf in unmatched_dsm:
+                    ch = st.selectbox(dk + ': ' + uf, src_opts, key='m_' + sn + '_' + uf)
                     if ch != '(leave empty)':
                         col_map[uf] = ch
-            info['map'] = col_map
 
-    st.header('3. Process and Map')
-    if st.button('Map All Sheets', type='primary'):
-        for sn, info in all_mappings.items():
-            dk = info['dk']
-            df = info['df']
-            col_map = info['map']
-            rows = map_dataframe(df, dk, col_map)
-            all_results[dk + '_' + sn] = {'dk': dk, 'sn': sn, 'rows': rows, 'fields': DSM_FIELDS[dk], 'count': len(rows)}
+            p['map'] = col_map
 
-        covered = set(info['dk'] for info in all_mappings.values())
+            st.markdown('**Source data preview (first 5 rows):**')
+            st.dataframe(df.head(5), use_container_width=True)
+
+    st.header('Process')
+    if st.button('Map and Generate Output', type='primary'):
+        results = {}
+        prog = st.progress(0)
+        items = list(proc.items())
+
+        for i, (sn, p) in enumerate(items):
+            dk = p['dk']
+            df = p['df']
+            col_map = p['map']
+            fields = p['fields']
+            mapped = map_df_to_dsm(df, dk, col_map)
+            results[dk] = {'sn': sn, 'rows': mapped, 'fields': fields, 'map': col_map}
+            prog.progress((i + 1) / len(items))
+
+        covered = set(results.keys())
         for dk in DSM_FIELDS:
             if dk not in covered:
-                rows = gen_sample(dk, pi)
-                all_results[dk + '_sample'] = {'dk': dk, 'sn': dk + ' (3 samples)', 'rows': rows, 'fields': DSM_FIELDS[dk], 'count': 3}
+                results[dk] = {'sn': '(3 samples)', 'rows': gen_sample(dk, pi), 'fields': DSM_FIELDS[dk], 'map': {}}
 
-        st.session_state['results'] = all_results
-        st.success('All datasets processed!')
+        st.session_state['res'] = results
+        st.success('Done! All datasets mapped.')
 
-    if 'results' not in st.session_state: return
-    results = st.session_state['results']
+    if 'res' not in st.session_state: return
+    results = st.session_state['res']
 
-    st.header('4. Results')
-    summary = []
-    for key, r in results.items():
-        summary.append({'Dataset': r['dk'], 'Source': r['sn'], 'Records': r['count'], 'Columns': len(r['fields'])})
-    st.dataframe(pd.DataFrame(summary), use_container_width=True)
+    st.header('Output Summary')
+    summ = []
+    for dk in DSM_FIELDS:
+        if dk in results:
+            r = results[dk]
+            summ.append({'Dataset': dk, 'Name': DS_LABELS.get(dk, dk), 'Source': r['sn'], 'Records': len(r['rows']), 'Columns': len(r['fields']), 'Mapped Cols': len(r['map'])})
+    st.dataframe(pd.DataFrame(summ), use_container_width=True)
 
-    st.header('5. Preview')
-    for key, r in results.items():
-        with st.expander(r['dk'] + ' - ' + r['sn'] + ' (' + str(r['count']) + ' records, ' + str(len(r['fields'])) + ' cols)'):
-            prev_data = []
-            for row in r['rows'][:5]:
-                prev_data.append([row.get(f, '') for f in r['fields'][1:]])
-            st.dataframe(pd.DataFrame(prev_data, columns=r['fields'][1:]), use_container_width=True)
+    st.header('Data Preview')
+    for dk in DSM_FIELDS:
+        if dk not in results: continue
+        r = results[dk]
+        with st.expander(dk + ' - ' + DS_LABELS.get(dk, dk) + ' (' + str(len(r['rows'])) + ' records)'):
+            prev = pd.DataFrame(r['rows'][:10], columns=r['fields'])
+            st.dataframe(prev, use_container_width=True)
+            csv_prev = build_csv(pi, inst, sub, dk, r['rows'][:3], r['fields'])
+            st.markdown('**CSV format preview:**')
+            st.code(csv_prev, language=None)
 
-    st.header('6. Export')
+    st.header('Export')
+    c1, c2 = st.columns(2)
 
-    st.subheader('Combined Excel Workbook')
-    buf = io.BytesIO()
-    with pd.ExcelWriter(buf, engine='openpyxl') as w:
-        for key, r in results.items():
-            dk = r['dk']
-            fields = r['fields']
-            data = [[row.get(f, '') for f in fields[1:]] for row in r['rows']]
-            df_out = pd.DataFrame(data, columns=fields[1:])
-            sheet_label = (dk + '_' + DS_LABELS.get(dk, dk))[:31]
-            df_out.to_excel(w, sheet_name=sheet_label, index=False)
-        pd.DataFrame(summary).to_excel(w, sheet_name='Summary', index=False)
-    fn_all = pi + sub + '_ALL_DATASETS'
-    st.download_button('Download ' + fn_all + '.xlsx', buf.getvalue(), fn_all + '.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+    with c1:
+        st.subheader('Combined Excel')
+        buf = io.BytesIO()
+        with pd.ExcelWriter(buf, engine='openpyxl') as w:
+            for dk in DSM_FIELDS:
+                if dk not in results: continue
+                r = results[dk]
+                df_out = pd.DataFrame(r['rows'], columns=r['fields'])
+                lbl = (dk + '_' + DS_LABELS.get(dk, dk))[:31]
+                df_out.to_excel(w, sheet_name=lbl, index=False)
+            pd.DataFrame(summ).to_excel(w, sheet_name='Summary', index=False)
+        fn = pi + sub + '_ALL'
+        st.download_button('Download ' + fn + '.xlsx', buf.getvalue(), fn + '.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
 
-    st.subheader('Individual CSV Files (pipe-delimited)')
-    cols = st.columns(5)
-    for i, (key, r) in enumerate(results.items()):
-        dk = r['dk']
-        fields = r['fields']
-        csv_content = build_csv(pi, inst, sub, dk, r['rows'], fields)
+    with c2:
+        st.subheader('Combined CSV (all datasets)')
+        all_csv = ''
+        for dk in DSM_FIELDS:
+            if dk not in results: continue
+            r = results[dk]
+            all_csv += '--- ' + dk + ' ---\n'
+            all_csv += build_csv(pi, inst, sub, dk, r['rows'], r['fields']) + '\n\n'
+        st.download_button('Download ALL.csv', all_csv, pi + sub + '_ALL.csv', 'text/csv')
+
+    st.subheader('Individual Files')
+    cols_csv = st.columns(5)
+    for i, dk in enumerate(DSM_FIELDS):
+        if dk not in results: continue
+        r = results[dk]
         fn = pi + sub + dk
-        with cols[i % 5]:
-            st.download_button(dk + '.csv', csv_content, fn + '.csv', 'text/csv', key='csv_' + key)
+        csv_data = build_csv(pi, inst, sub, dk, r['rows'], r['fields'])
+        with cols_csv[i % 5]:
+            st.download_button(dk + '.csv', csv_data, fn + '.csv', 'text/csv', key='c_' + dk)
 
-    st.subheader('Individual Excel Files')
-    cols2 = st.columns(5)
-    for i, (key, r) in enumerate(results.items()):
-        dk = r['dk']
-        fields = r['fields']
-        buf2 = io.BytesIO()
-        data = [[row.get(f, '') for f in fields[1:]] for row in r['rows']]
-        df_out = pd.DataFrame(data, columns=fields[1:])
-        with pd.ExcelWriter(buf2, engine='openpyxl') as w:
-            df_out.to_excel(w, sheet_name=dk, index=False)
+    cols_xl = st.columns(5)
+    for i, dk in enumerate(DSM_FIELDS):
+        if dk not in results: continue
+        r = results[dk]
         fn = pi + sub + dk
-        with cols2[i % 5]:
-            st.download_button(dk + '.xlsx', buf2.getvalue(), fn + '.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', key='xl_' + key)
+        xl_data = build_xlsx(r['rows'], r['fields'], dk)
+        with cols_xl[i % 5]:
+            st.download_button(dk + '.xlsx', xl_data, fn + '.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', key='x_' + dk)
 
 if __name__ == '__main__':
     main()
