@@ -20,7 +20,130 @@ CMC_FIELDS = ['Record_ID','PI_Identification_Code','Branch_Identification_Code',
 CCG_FIELDS = ['Record_ID','PI_Identification_Code','Branch_Identification_Code','Borrowers_Client_Number','Borrower_Account_Reference','Guarantor_Classification','Guarantee_Type','Guarantor_Type','Group_Identification_Joint_Account_Identification'] + II_FIELDS + GSCAFB_FIELDS + EI_FIELDS + PCI_FIELDS + SCI_FIELDS
 FRA_FIELDS = ['Record_ID','PI_Identification_Code','Branch_Identification_Code','Client_Number','Consumer_Classification','Category_Code','Sub_Category_Code','Incident_Date','Loss_Amount','Currency_Type','Incident_Details','Forensic_Information_Available'] + II_FIELDS + GSCAFB_FIELDS + EI_FIELDS + PCI_FIELDS + SCI_FIELDS
 DATASET_REGISTRY = {'PI':{'fields':PI_FIELDS,'id':'PI','label':'Participating Institution'},'IB':{'fields':IB_FIELDS,'id':'IB','label':'Institution Branch'},'CBA':{'fields':CBA_FIELDS,'id':'CBA','label':'Credit Borrower Account'},'CAP':{'fields':CAP_FIELDS,'id':'CAP','label':'Credit Application'},'BC':{'fields':BC_FIELDS,'id':'BC','label':'Bounced Cheques'},'PIS':{'fields':PIS_FIELDS,'id':'PIS','label':'PI Stakeholder'},'BS':{'fields':BS_FIELDS,'id':'BS','label':'Borrower Stakeholder'},'CMC':{'fields':CMC_FIELDS,'id':'CMC','label':'Collateral - Material'},'CCG':{'fields':CCG_FIELDS,'id':'CCG','label':'Collateral - Guarantor'},'FRA':{'fields':FRA_FIELDS,'id':'FRA','label':'Financial Malpractice'}}
+PRODUCT_MAP = {'personal loan':'10','salary loan':'10','unsecured':'10','secured loan':'11','business loan':'11','mortgage':'6','overdraft':'7','agriculture':'16','mobile loan':'14','hire purchase':'1','group loan':'10','letter of credit':'3','line of credit':'4','bond':'8','revolving':'9','leasing':'2','guarantee':'0','invoice':'13','student':'12','sbrf':'15','receivables':'17','home':'10','emergency':'10','acf':'16'}
+STATUS_MAP = {'current':'5','active':'5','performing':'5','arrears':'1','past due':'1','delinquent':'1','outstanding':'1','restructured':'2','written off':'3','write off':'3','write-off':'3','closed':'4','fully paid':'4','paid off':'4','settled':'4','recovery':'6','forfeiture':'7'}
+FREQUENCY_MAP = {'monthly':'5','weekly':'10','daily':'2','fortnightly':'3','quarterly':'7','annually':'0','bullet':'1','irregular':'4','semi annually':'9','other':'6'}
+COLLATERAL_MAP = {'concession':'1','guarantee':'3','motor':'4','vehicle':'4','negative pledge':'5','other asset':'6','financial asset':'7','plant':'8','property':'9','mortgage':'9','quoted share':'10','supportive letter':'11','unit trust':'13','unquoted share':'14','chattel':'15'}
+STAKEHOLDER_CAT_MAP = {'director':'0','manager':'1','shareholder':'2','director shareholder':'3','director manager':'4','signatory':'5','entrepreneur':'6','owner':'6','government':'7'}
+FRAUD_CAT_MAP = {'false identity':'1','false employer':'2','illegal sale':'3','other':'4','evading':'5','aid':'6','insurance':'8','defaulting':'9','persona unknown':'10','suspect':'11','victim':'12'}
+TITLES = ['mr.','mrs.','ms.','dr.','prof.','hon.','rev.','eng.','sir','mr','mrs','ms','dr']
 
+def safe_str(val):
+    if val is None: return ''
+    if isinstance(val, float) and np.isnan(val): return ''
+    return str(val).strip()
+def fmt_date(val):
+    s = safe_str(val)
+    if not s: return ''
+    if re.match(r'^\d{8}$', s): return s
+    try:
+        dt = pd.to_datetime(val)
+        return '' if pd.isna(dt) else dt.strftime('%Y%m%d')
+    except: return s
+def fmt_amount(val):
+    s = safe_str(val)
+    if not s: return ''
+    s = s.replace(',','').replace(' ','')
+    try: return f'{float(s):.2f}'
+    except: return s
+def parse_interest_rate(val):
+    s = safe_str(val)
+    if not s: return ''
+    m = re.search(r'([\d.]+)', s)
+    if not m: return ''
+    rate = float(m.group(1))
+    lo = s.lower()
+    if 'month' in lo: rate *= 12
+    elif 'week' in lo: rate *= 52
+    elif 'day' in lo: rate *= 365
+    return f'{rate:.2f}'
+def parse_duration_days(val):
+    s = safe_str(val)
+    if not s: return 0
+    m = re.search(r'(\d+)', s)
+    if not m: return 0
+    n = int(m.group(1)); lo = s.lower()
+    if 'year' in lo: return n*365
+    if 'week' in lo: return n*7
+    if 'day' in lo: return n
+    return n*30
+def parse_duration_months(val):
+    s = safe_str(val)
+    if not s: return 0
+    m = re.search(r'(\d+)', s)
+    if not m: return 0
+    n = int(m.group(1)); lo = s.lower()
+    if 'year' in lo: return n*12
+    if 'week' in lo: return max(1,n//4)
+    if 'day' in lo: return max(1,n//30)
+    return n
+def parse_name(full_name):
+    s = safe_str(full_name)
+    if not s: return ('','','','')
+    if ' - ' in s: s = s.split(' - ',1)[0].strip()
+    tokens = s.split()
+    cleaned = [t for t in tokens if t.lower().rstrip('.') not in [x.rstrip('.') for x in TITLES]]
+    if not cleaned: cleaned = tokens
+    if not cleaned: return ('','','','')
+    surname = cleaned[-1]; fore1 = cleaned[0] if len(cleaned)>1 else ''; fore2 = cleaned[1] if len(cleaned)>2 else ''
+    fore3 = cleaned[2] if len(cleaned)>3 and cleaned[2]!=surname else ''
+    if fore1 == surname: fore1 = ''
+    return (surname, fore1, fore2, fore3)
+def parse_employer(nc):
+    s = safe_str(nc)
+    if ' - ' in s: return s.split(' - ',1)[1].strip()
+    return ''
+def translate(val, table, default=''):
+    s = safe_str(val).lower()
+    for k,v in table.items():
+        if k in s: return v
+    return default
+def classify_risk(dp):
+    try: d = int(float(safe_str(dp) or '0'))
+    except: d = 0
+    if d==0: return '5'
+    if d<90: return '2'
+    if d<180: return '1'
+    if d<365: return '3'
+    return '4'
+def q(val): return '"'+safe_str(val)+'"'
+def _pci():
+    r=['']*28; r[10]='0'; r[13]='UG'; r[15]='O'; r[16]='256'; r[20]='256'; return r
+def _sci():
+    r=['']*28; r[10]='0'; r[13]='UG'; r[15]='O'; return r
+def _ii(id_num=''):
+    r=['']*12
+    if id_num: r[6]=id_num; r[7]='UG'; r[8]='UG'; r[9]='UG'
+    return r
+def _gs(sn,f1,f2,f3): return ['','','','','','',sn,f1,f2,f3,'','','']
+def _ei(emp=''): return ['0','',emp,'','','','']
+def _s(row,cm,k):
+    c=cm.get(k,'')
+    return row[c] if c and c in row.index else ''
+CBA_HINTS = {'Branch':['branch'],'Disbursed Date':['disbursed date'],'Name1':[],'Name2':[],'Loan Product':['loan product','product'],'Loan#':['loan#','loan_number'],'Disbursed':['disbursed'],'Outstanding':['outstanding'],'Borrower#':['borrower#','client_number'],'ID NUMBER':['id number','national_id'],'Interest Rate':['interest rate'],'Duration':['duration','term'],'PendingDue':['pendingdue','overdue'],'Amortization':['amortization'],'Maturity':['maturity'],'Balance':['balance'],'Last Pay_t Amount':['last pay_t amount'],'Last Pay_t Date':['last pay_t date'],'Repayment':['repayment'],'DaysPast':['dayspast','days_past'],'Status':['status']}
+CAP_HINTS = {'Branch':['branch'],'Client#':['client','borrower#'],'Application Ref':['application'],'App Date':['application_date'],'Amount':['amount'],'Currency':['currency'],'Product':['product'],'App Status':['status'],'Rejection':['rejection'],'Approved Amount':['approved'],'ID NUMBER':['id number'],'Name1':[],'Name2':[]}
+BC_HINTS = {'Branch':['branch'],'Client#':['client'],'Cheque Account Ref':['cheque_account'],'Cheque Number':['cheque_number'],'Cheque Amount':['amount'],'Currency':['currency'],'Bounce Date':['bounce_date'],'Bounce Reason':['reason'],'ID NUMBER':['id number'],'Name1':[],'Name2':[]}
+PIS_HINTS = {'Stakeholder Type':['type'],'Stakeholder Category':['category'],'Shareholder %':['shareholder'],'ID NUMBER':['id number'],'Name1':[],'Name2':[]}
+BS_HINTS = {'Branch':['branch'],'Borrower#':['borrower'],'Stakeholder Type':['type'],'Stakeholder Category':['category'],'Shareholder %':['shareholder'],'ID NUMBER':['id number'],'Name1':[],'Name2':[]}
+CMC_HINTS = {'Branch':['branch'],'Borrower#':['borrower'],'Account Ref':['account'],'Collateral Type':['collateral_type'],'Collateral Ref':['collateral_ref'],'Description':['description'],'Currency':['currency'],'Market Value':['market_value'],'Forced Sale':['forced_sale'],'Valuation Expiry':['valuation_expiry'],'Instrument':['instrument'],'Valuation Date':['valuation_date']}
+CCG_HINTS = {'Branch':['branch'],'Borrower#':['borrower'],'Account Ref':['account'],'Guarantor Classification':['classification'],'Guarantee Type':['guarantee_type'],'Guarantor Type':['guarantor_type'],'Group ID':['group'],'ID NUMBER':['id number'],'Name1':[],'Name2':[]}
+FRA_HINTS = {'Branch':['branch'],'Client#':['client'],'Category':['category'],'Sub Category':['sub_category'],'Incident Date':['incident_date'],'Loss Amount':['loss'],'Currency':['currency'],'Incident Details':['details'],'Forensic':['forensic'],'ID NUMBER':['id number'],'Name1':[],'Name2':[]}
+PI_HINTS = {'Institution Type':['institution_type'],'Institution Name':['name'],'License Date':['license_date'],'License Number':['license_number']}
+IB_HINTS = {'Branch Code':['branch_code'],'Branch Name':['branch_name','branch'],'Branch Type':['branch_type'],'Date Opened':['date_opened']}
+DATASET_HINTS = {'CBA':CBA_HINTS,'CAP':CAP_HINTS,'BC':BC_HINTS,'PIS':PIS_HINTS,'BS':BS_HINTS,'CMC':CMC_HINTS,'CCG':CCG_HINTS,'FRA':FRA_HINTS,'PI':PI_HINTS,'IB':IB_HINTS}
+def auto_detect_columns(source_cols, hints):
+    col_map={}; lower_cols={c.lower().strip():c for c in source_cols}
+    name_cols=[c for c in source_cols if c.lower().strip()=='name']
+    if len(name_cols)>=2: col_map['Name1'],col_map['Name2']=name_cols[0],name_cols[1]
+    elif len(name_cols)==1: col_map['Name1']=col_map['Name2']=name_cols[0]
+    for logical,hint_list in hints.items():
+        if logical in ('Name1','Name2') or logical in col_map: continue
+        for h in hint_list:
+            if h in lower_cols: col_map[logical]=lower_cols[h]; break
+        if logical not in col_map:
+            ll=logical.lower().strip()
+            if ll in lower_cols: col_map[logical]=lower_cols[ll]
+    return col_map
 def map_cba(row,pi,ccy,lp,sub,cm):
     s=lambda k:_s(row,cm,k); dp=safe_str(s('DaysPast')) or '0'; status=translate(s('Status'),STATUS_MAP,'5'); risk=classify_risk(dp); prod=translate(s('Loan Product'),PRODUCT_MAP,'10')
     nm=safe_str(s('Name2')) or safe_str(s('Name1')); sn,f1,f2,f3=parse_name(nm); emp=parse_employer(s('Name1')); ann=parse_interest_rate(s('Interest Rate'))
@@ -102,18 +225,17 @@ def map_ib(row,pi,cm):
     while len(out)<t: out.append('')
     return out[:t]
 MAPPER={'CBA':lambda r,c:map_cba(r,c['pi'],c['ccy'],c['lp'],c['sub'],c['cm']),'CAP':lambda r,c:map_cap(r,c['pi'],c['ccy'],c['sub'],c['cm']),'BC':lambda r,c:map_bc(r,c['pi'],c['ccy'],c['cm']),'PIS':lambda r,c:map_pis(r,c['pi'],c['cm']),'BS':lambda r,c:map_bs(r,c['pi'],c['cm']),'CMC':lambda r,c:map_cmc(r,c['pi'],c['ccy'],c['cm']),'CCG':lambda r,c:map_ccg(r,c['pi'],c['cm']),'FRA':lambda r,c:map_fra(r,c['pi'],c['ccy'],c['cm']),'PI':lambda r,c:map_pi(r,c['pi'],c['cm']),'IB':lambda r,c:map_ib(r,c['pi'],c['cm'])}
-
 GEN_M={1:'PI_Identification_Code'}
 DS_M={'CBA':{1:'PI_Identification_Code',5:'Credit_Account_Reference',6:'Credit_Account_Date',15:'Currency',27:'Current_Balance_Amount',32:'Credit_Account_Status'}}
 def quality_checks(rows,fields,dk):
-    issues=[]; mand=DS_M.get(dk,GEN_M); seen=set()
+    issues=[]; mand=DS_M.get(dk,GEN_M)
     for i,row in enumerate(rows,1):
         for idx,nm in mand.items():
             if idx<len(row) and not safe_str(row[idx]): issues.append((i,nm,'Mandatory field empty'))
     return issues
 def hdr_line(pi,nm,sd,cd,did): return '|'.join(q(p) for p in ['H',pi,nm,sd,DSM_VERSION,cd,did])
 def data_line(row): return '|'.join(q(v) for v in row)
-def to_csv(hdr,rows): return chr(10).join([hdr]+[data_line(r) for r in rows])
+def to_csv(hdr,rows): return '\n'.join([hdr]+[data_line(r) for r in rows])
 def to_xlsx(hdr,rows,fields,dk):
     n=len(fields); data=[r[:n] for r in rows]; df=pd.DataFrame(data,columns=fields); buf=io.BytesIO()
     with pd.ExcelWriter(buf,engine='openpyxl') as w:
@@ -266,10 +388,10 @@ def main():
             st.session_state['mr']=ar; st.success('All 10 done!')
         if 'mr' not in st.session_state: return
         ar=st.session_state['mr']
-        sm=[]
+        sm2=[]
         for dk in DATASET_REGISTRY:
-            r=ar[dk]; sm.append({'Dataset':dk,'Desc':DATASET_REGISTRY[dk]['label'],'Rows':len(r['rows']),'Cols':len(r['fields']),'Status':r['status']})
-        st.dataframe(pd.DataFrame(sm),use_container_width=True)
+            r=ar[dk]; sm2.append({'Dataset':dk,'Desc':DATASET_REGISTRY[dk]['label'],'Rows':len(r['rows']),'Cols':len(r['fields']),'Status':r['status']})
+        st.dataframe(pd.DataFrame(sm2),use_container_width=True)
         for dk in DATASET_REGISTRY:
             r=ar[dk]
             with st.expander(dk+' ('+str(len(r['rows']))+' rows)'):
@@ -278,7 +400,7 @@ def main():
         with pd.ExcelWriter(buf,engine='openpyxl') as w:
             for dk in DATASET_REGISTRY:
                 r=ar[dk]; n=len(r['fields']); pd.DataFrame([row[:n] for row in r['rows']],columns=r['fields']).to_excel(w,sheet_name=(dk+'_'+DATASET_REGISTRY[dk]['label'])[:31],index=False)
-            pd.DataFrame(sm).to_excel(w,sheet_name='Summary',index=False)
+            pd.DataFrame(sm2).to_excel(w,sheet_name='Summary',index=False)
         st.download_button('ALL_DATASETS.xlsx',buf.getvalue(),pi+sub+'_ALL.xlsx','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
         cc=st.columns(5)
         for i,dk in enumerate(DATASET_REGISTRY):
