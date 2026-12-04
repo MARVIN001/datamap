@@ -27,25 +27,7 @@ DSM = {
 
 LABELS = {'PI':'Participating Institution','IB':'Institution Branch','CBA':'Credit Borrower Account','CAP':'Credit Application','BC':'Bounced Cheques','PIS':'PI Stakeholder','BS':'Borrower Stakeholder','CMC':'Collateral Material','CCG':'Collateral Guarantor','FRA':'Financial Malpractice'}
 
-# Expand abbreviations and common variants before matching
-EXPAND = {
-    "pay't":"payment","payt":"payment","amt":"amount","no":"number","nr":"number",
-    "num":"number","ref":"reference","freq":"frequency","id":"identification",
-    "info":"information","addr":"address","tel":"telephone","mob":"mobile",
-    "fax":"facsimile","desc":"description","cert":"certificate","reg":"registration",
-    "cls":"classification","class":"classification","stat":"status","dt":"date",
-    "bal":"balance","int":"interest","calc":"calculation","meth":"method",
-    "disb":"disbursement","arrrs":"arrears","restruc":"restructured",
-    "instl":"instalment","instal":"instalment","inst":"instalment",
-    "prov":"provision","clos":"closure","reas":"reason",
-    "own":"ownership","oship":"ownership",
-    "dial":"dialling","code":"code","ctry":"country",
-    "borr":"borrower","guar":"guarantor","stkhldr":"stakeholder",
-    "shrhld":"shareholder","coll":"collateral","val":"valuation",
-    "mkt":"market","frc":"forced","exp":"expiry",
-    "employ":"employment","occ":"occupation","emp":"employer",
-    "sal":"salary","inc":"income",
-}
+EXPAND = {"pay't":"payment","payt":"payment","amt":"amount","no":"number","nr":"number","num":"number","ref":"reference","freq":"frequency","id":"identification","info":"information","tel":"telephone","mob":"mobile","fax":"facsimile","desc":"description","cert":"certificate","reg":"registration","cls":"classification","stat":"status","dt":"date","bal":"balance","int":"interest","calc":"calculation","disb":"disbursement","instl":"instalment","instal":"instalment","prov":"provision","clos":"closure","reas":"reason","own":"ownership","dial":"dialling","borr":"borrower","guar":"guarantor","coll":"collateral","val":"valuation","mkt":"market","frc":"forced","exp":"expiry","employ":"employment","occ":"occupation","emp":"employer","sal":"salary","inc":"income"}
 
 def ss(v):
     if v is None: return ''
@@ -55,89 +37,60 @@ def ss(v):
 def q(v): return '"'+ss(v)+'"'
 
 def expand_text(t):
-    t = re.sub(r"[^a-z0-9\s]", " ", t.lower())
-    words = t.split()
-    out = []
-    for w in words:
-        out.append(EXPAND.get(w, w))
-    return ' '.join(out)
+    t = re.sub(r"[^a-z0-9\s]"," ",t.lower())
+    return ' '.join(EXPAND.get(w,w) for w in t.split())
 
 def norm(c):
-    t = expand_text(str(c))
-    return re.sub(r'\s+','_',t).strip('_')
-
-def similarity(a, b):
-    return SequenceMatcher(None, a, b).ratio()
+    return re.sub(r'\s+','_',expand_text(str(c))).strip('_')
 
 def smart_match(src_cols, dsm_fields):
     mapping = {}
-    used_src = set()
-
-    # Build normalized lookups
+    used = set()
     src_map = {}
     for c in src_cols:
         n = norm(c)
-        if n not in src_map:
-            src_map[n] = c
+        if n not in src_map: src_map[n] = c
+    dsm_norms = {f: norm(f) for f in dsm_fields}
 
-    dsm_map = {}
+    # Pass 1: exact
     for f in dsm_fields:
-        n = norm(f)
-        dsm_map[f] = n
+        dn = dsm_norms[f]
+        if dn in src_map and src_map[dn] not in used:
+            mapping[f] = src_map[dn]; used.add(src_map[dn])
 
-    # Pass 1: Exact normalized match
-    for dsm_f in dsm_fields:
-        dn = dsm_map[dsm_f]
-        if dn in src_map and src_map[dn] not in used_src:
-            mapping[dsm_f] = src_map[dn]
-            used_src.add(src_map[dn])
-
-    # Pass 2: One contains the other (long enough to avoid false matches)
-    for dsm_f in dsm_fields:
-        if dsm_f in mapping: continue
-        dn = dsm_map[dsm_f]
+    # Pass 2: contains
+    for f in dsm_fields:
+        if f in mapping: continue
+        dn = dsm_norms[f]
         if len(dn) < 5: continue
         for sn, sc in src_map.items():
-            if sc in used_src: continue
-            if len(sn) < 5: continue
+            if sc in used or len(sn) < 5: continue
             if dn in sn or sn in dn:
-                mapping[dsm_f] = sc
-                used_src.add(sc)
-                break
+                mapping[f] = sc; used.add(sc); break
 
-    # Pass 3: Fuzzy match (similarity > 0.80)
-    for dsm_f in dsm_fields:
-        if dsm_f in mapping: continue
-        dn = dsm_map[dsm_f]
-        best_score = 0
-        best_src = None
+    # Pass 3: fuzzy 80%
+    for f in dsm_fields:
+        if f in mapping: continue
+        dn = dsm_norms[f]
+        best = 0; best_c = None
         for sn, sc in src_map.items():
-            if sc in used_src: continue
-            score = similarity(dn, sn)
-            if score > best_score:
-                best_score = score
-                best_src = sc
-        if best_score >= 0.80 and best_src:
-            mapping[dsm_f] = best_src
-            used_src.add(best_src)
+            if sc in used: continue
+            s = SequenceMatcher(None, dn, sn).ratio()
+            if s > best: best = s; best_c = sc
+        if best >= 0.80 and best_c:
+            mapping[f] = best_c; used.add(best_c)
 
-    # Pass 4: Key word overlap (at least 60% of DSM words found in source)
-    for dsm_f in dsm_fields:
-        if dsm_f in mapping: continue
-        dn = dsm_map[dsm_f]
-        dw = set(dn.split('_'))
+    # Pass 4: word overlap 60%
+    for f in dsm_fields:
+        if f in mapping: continue
+        dw = set(dsm_norms[f].split('_'))
         if len(dw) < 2: continue
         for sn, sc in src_map.items():
-            if sc in used_src: continue
+            if sc in used: continue
             sw = set(sn.split('_'))
-            overlap = len(dw & sw)
-            if overlap / len(dw) >= 0.6 and overlap >= 2:
-                mapping[dsm_f] = sc
-                used_src.add(sc)
-                break
-
-    # Pass 5: Position-based for remaining (same column index if source has same count)
-    # Skip this - too risky
+            ov = len(dw & sw)
+            if ov / len(dw) >= 0.6 and ov >= 2:
+                mapping[f] = sc; used.add(sc); break
 
     return mapping
 
@@ -145,21 +98,11 @@ def detect_ds(sn, cols):
     s = sn.lower().strip().replace(' ','_')
     for dk in DSM:
         if s == dk.lower() or s.startswith(dk.lower()+'_'): return dk
-    tk = {'cba':'CBA','cap':'CAP','bc':'BC','cmc':'CMC','ccg':'CCG','fra':'FRA','pis':'PIS','bs':'BS','ib':'IB',
-          'loan':'CBA','credit_borrower':'CBA','borrower_account':'CBA',
-          'application':'CAP','credit_app':'CAP',
-          'cheque':'BC','bounced':'BC',
-          'collateral':'CMC','material':'CMC',
-          'guarantor':'CCG','credit_guarantor':'CCG',
-          'fraud':'FRA','malpractice':'FRA',
-          'stakeholder':'PIS','institution_stak':'PIS',
-          'borrower_stak':'BS',
-          'branch':'IB','institution_branch':'IB',
-          'participating':'PI'}
+    tk = {'cba':'CBA','cap':'CAP','bc':'BC','cmc':'CMC','ccg':'CCG','fra':'FRA','pis':'PIS','bs':'BS','ib':'IB','loan':'CBA','credit_borrower':'CBA','application':'CAP','cheque':'BC','bounced':'BC','collateral':'CMC','guarantor':'CCG','fraud':'FRA','malpractice':'FRA','stakeholder':'PIS','branch':'IB','participating':'PI'}
     for t, dk in tk.items():
         if t in s: return dk
     cn = ' '.join(norm(c) for c in cols)
-    if 'credit_account_reference' in cn or 'credit_account_date' in cn: return 'CBA'
+    if 'credit_account_reference' in cn: return 'CBA'
     if 'credit_application_reference' in cn: return 'CAP'
     if 'cheque_number' in cn: return 'BC'
     if 'collateral_type' in cn: return 'CMC'
@@ -167,9 +110,28 @@ def detect_ds(sn, cols):
     if 'incident_date' in cn: return 'FRA'
     return None
 
+def clean_sheet(raw):
+    df = raw.copy()
+    if df.empty: return df, 0
+
+    # Check if first column is H/D marker
+    fc = str(df.columns[0]).strip()
+    fc_vals = df[df.columns[0]].astype(str).str.strip().str.upper().unique().tolist()
+
+    if fc.lower() in ['data','record_id','record','type'] or set(fc_vals) <= {'H','D','**','NAN',''}:
+        hd_col = df.columns[0]
+        # Count D rows before filtering
+        d_mask = df[hd_col].astype(str).str.strip().str.upper() == 'D'
+        total_d = d_mask.sum()
+        df = df[d_mask].drop(columns=[hd_col]).reset_index(drop=True)
+        return df, total_d
+
+    return df, len(df)
+
 def main():
     st.set_page_config(page_title='DATAMAP',layout='wide')
     st.title('DATAMAP - BOU DSM v8.0 / DVR v6.0')
+    st.caption('Smart column matching with data populated in output')
 
     st.sidebar.header('Settings')
     pi_code = st.sidebar.text_input('PI Code','CB999')
@@ -178,13 +140,12 @@ def main():
     sub = sub_dt.strftime('%Y%m%d')
     cre = datetime.date.today().strftime('%Y%m%d')
     st.sidebar.markdown('---')
-    for dk in DSM:
-        st.sidebar.text(dk+': '+str(len(DSM[dk])+1)+' cols')
+    for dk in DSM: st.sidebar.text(dk+': '+str(len(DSM[dk])+1)+' cols')
     st.sidebar.warning('Prototype - verify outputs')
 
     up = st.file_uploader('Upload Excel or CSV',type=['xlsx','xls','csv'])
     if not up:
-        st.info('Upload a file. Multi-sheet Excel supported. Each sheet auto-detected as a dataset.')
+        st.info('Upload file to begin')
         return
 
     if up.name.endswith('.csv'):
@@ -195,62 +156,62 @@ def main():
 
     st.success(up.name+' | '+str(len(sheets))+' sheet(s): '+', '.join(sheets.keys()))
 
-    if st.button('Process',type='primary'):
+    # Show raw data first
+    for sn, df in sheets.items():
+        with st.expander('Raw data: '+sn+' ('+str(len(df))+' rows x '+str(len(df.columns))+' cols)'):
+            st.dataframe(df.head(10),use_container_width=True)
+
+    if st.button('Process and Map',type='primary'):
         results = {}
         log = []
 
         for sn, raw in sheets.items():
             if raw.empty:
-                log.append({'Sheet':sn,'Dataset':'','Status':'Empty - skipped','Matched':'','Records':0})
+                log.append({'Sheet':sn,'Dataset':'','Records':0,'Matched':'','Status':'Empty'})
                 continue
-            df = raw.copy()
 
-            # Remove H/D record column
-            fc = str(df.columns[0]).strip().lower()
-            if fc in ['data','record_id','h','d','record','type']:
-                hd = df.columns[0]
-                df = df[df[hd].astype(str).str.strip().str.upper()=='D'].drop(columns=[hd]).reset_index(drop=True)
-                if df.empty:
-                    log.append({'Sheet':sn,'Dataset':'','Status':'No D rows','Matched':'','Records':0})
-                    continue
+            df, row_count = clean_sheet(raw)
+
+            if df.empty:
+                log.append({'Sheet':sn,'Dataset':'','Records':0,'Matched':'','Status':'No data rows'})
+                continue
 
             dk = detect_ds(sn, df.columns.tolist())
             if dk is None:
-                log.append({'Sheet':sn,'Dataset':'?','Status':'Cannot detect dataset','Matched':'','Records':len(df)})
+                log.append({'Sheet':sn,'Dataset':'?','Records':len(df),'Matched':'','Status':'Cannot detect'})
                 continue
 
             dsm_fields = DSM[dk]
             col_map = smart_match(df.columns.tolist(), dsm_fields)
-            matched = len(col_map)
-            total = len(dsm_fields)
 
-            # Build output: DSM columns in order, data from source where matched
+            # BUILD OUTPUT WITH DATA
             out_rows = []
-            for _, row in df.iterrows():
+            for idx in range(len(df)):
+                row = df.iloc[idx]
                 r = ['D']
                 for f in dsm_fields:
-                    if f in col_map and col_map[f] in row.index:
-                        r.append(ss(row[col_map[f]]))
+                    if f in col_map:
+                        src_col = col_map[f]
+                        if src_col in df.columns:
+                            r.append(ss(row[src_col]))
+                        else:
+                            r.append('')
                     else:
                         r.append('')
                 out_rows.append(r)
 
             out_cols = ['Record_ID'] + dsm_fields
-            results[dk] = {'sn':sn,'rows':out_rows,'cols':out_cols,'map':col_map,'matched':matched,'total':total}
-            log.append({'Sheet':sn,'Dataset':dk,'Status':'Mapped','Matched':str(matched)+'/'+str(total),'Records':len(out_rows)})
+            results[dk] = {'sn':sn,'rows':out_rows,'cols':out_cols,'map':col_map,'matched':len(col_map),'total':len(dsm_fields),'src_rows':len(df)}
+            log.append({'Sheet':sn,'Dataset':dk,'Records':len(out_rows),'Matched':str(len(col_map))+'/'+str(len(dsm_fields)),'Status':'OK - data mapped'})
 
-        # Samples for missing
+        # Samples for missing datasets
         for dk in DSM:
             if dk not in results:
-                dsm_fields = DSM[dk]
-                out_cols = ['Record_ID'] + dsm_fields
-                rows = []
-                for n in range(1,4):
-                    r = ['D'] + ['']*len(dsm_fields)
-                    r[1] = pi_code
-                    rows.append(r)
-                results[dk] = {'sn':'(samples)','rows':rows,'cols':out_cols,'map':{},'matched':0,'total':len(dsm_fields)}
-                log.append({'Sheet':'','Dataset':dk,'Status':'3 blank samples','Matched':'0/'+str(len(dsm_fields)),'Records':3})
+                fields = DSM[dk]
+                out_cols = ['Record_ID'] + fields
+                rows = [['D',pi_code]+['']*(len(fields)-1) for _ in range(3)]
+                results[dk] = {'sn':'(samples)','rows':rows,'cols':out_cols,'map':{},'matched':0,'total':len(fields),'src_rows':0}
+                log.append({'Sheet':'','Dataset':dk,'Records':3,'Matched':'0','Status':'Blank samples'})
 
         st.session_state['r'] = results
         st.session_state['log'] = log
@@ -259,43 +220,49 @@ def main():
     results = st.session_state['r']
     log = st.session_state['log']
 
-    st.header('Processing Summary')
+    st.header('Summary')
     st.dataframe(pd.DataFrame(log),use_container_width=True)
 
-    st.header('Column Mapping')
+    st.header('Mapping Details')
     for dk in DSM:
         if dk not in results: continue
         r = results[dk]
         if not r['map']: continue
-        with st.expander(dk+' - '+LABELS.get(dk,dk)+' | '+str(r['matched'])+'/'+str(r['total'])+' matched | '+str(len(r['rows']))+' records'):
-            md = [{'DSM Column (output)':d,'Source Column (input)':s,'Match':'Y'} for d,s in r['map'].items()]
-            unm = [f for f in DSM[dk] if f not in r['map']]
-            for u in unm:
-                md.append({'DSM Column (output)':u,'Source Column (input)':'','Match':'BLANK'})
-            st.dataframe(pd.DataFrame(md),use_container_width=True,height=min(600,len(md)*35+50))
+        with st.expander(dk+' | '+str(r['matched'])+'/'+str(r['total'])+' matched | '+str(len(r['rows']))+' records'):
+            md = []
+            for d, s in r['map'].items():
+                md.append({'DSM Field':d,'Source Column':s,'Data':'YES'})
+            for f in DSM[dk]:
+                if f not in r['map']:
+                    md.append({'DSM Field':f,'Source Column':'','Data':'BLANK'})
+            st.dataframe(pd.DataFrame(md),use_container_width=True,height=min(500,len(md)*35+50))
 
-    st.header('Output Preview')
+    st.header('Output Data Preview')
     for dk in DSM:
         if dk not in results: continue
         r = results[dk]
-        with st.expander(dk+' | '+str(len(r['rows']))+' rows x '+str(len(r['cols']))+' cols'):
-            st.dataframe(pd.DataFrame(r['rows'][:15],columns=r['cols']),use_container_width=True)
+        with st.expander(dk+' - '+LABELS.get(dk,dk)+' | '+str(len(r['rows']))+' rows x '+str(len(r['cols']))+' cols'):
+            pdf = pd.DataFrame(r['rows'][:20],columns=r['cols'])
+            st.dataframe(pdf,use_container_width=True)
+            # Count non-empty cells
+            data_cells = sum(1 for row in r['rows'][:20] for v in row if v and v != 'D')
+            st.text('Data cells in preview: '+str(data_cells))
 
     st.header('Export')
     fn = pi_code + sub
 
-    # Combined Excel
+    # Combined Excel with all data
     buf = io.BytesIO()
     with pd.ExcelWriter(buf,engine='openpyxl') as w:
         for dk in DSM:
             if dk not in results: continue
             r = results[dk]
             pd.DataFrame(r['rows'],columns=r['cols']).to_excel(w,sheet_name=dk,index=False)
-    st.download_button('ALL DATASETS ('+fn+'_ALL.xlsx)',buf.getvalue(),fn+'_ALL.xlsx','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+    st.download_button('ALL ('+fn+'_ALL.xlsx)',buf.getvalue(),fn+'_ALL.xlsx','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
 
-    st.markdown('**Individual CSV files** (pipe-delimited, with H header):')
+    st.markdown('**CSV files (pipe-delimited with H header):**')
     cc = st.columns(5)
-    for i,dk in enumerate(DSM):
+    for i, dk in enumerate(DSM):
         if dk not in results: continue
         r = results[dk]
         hdr = '|'.join(q(x) for x in ['H',pi_code,pi_name,sub,DSM_VERSION,cre,dk])
@@ -306,9 +273,9 @@ def main():
         with cc[i%5]:
             st.download_button(dk+'.csv',csv,fn+dk+'.csv','text/csv',key='c'+dk)
 
-    st.markdown('**Individual Excel files:**')
+    st.markdown('**Excel files:**')
     xc = st.columns(5)
-    for i,dk in enumerate(DSM):
+    for i, dk in enumerate(DSM):
         if dk not in results: continue
         r = results[dk]
         b = io.BytesIO()
